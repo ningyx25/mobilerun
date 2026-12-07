@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
@@ -36,6 +37,21 @@ logger = logging.getLogger("mobilerun")
 # travels in ``device.serial`` (mirrors android-world / mobile-world).
 MOBILE_GYM_CONNECTION = "mobile-gym"
 MOBILE_GYM_DEFAULT_URL = "https://localhost:4180"
+
+#: Capture format for the native frame. PNG is the default now that the
+#: planner consumes the frame *unchanged*: JPEG q80 artifacts land directly on
+#: the small text it has to read (prices, percentages, timestamps). The frame
+#: is already at the simulator's physical resolution (360x800 CSS x DPR 3 =
+#: 1080x2400); compression is the only remaining loss. PNG is ~3x the bytes of
+#: q80 (445 KB vs 137 KB on a real frame), which is negligible over localhost.
+#: The executor still downsamples and re-encodes within its own limits, so it
+#: benefits only through a cleaner source.
+MOBILEGYM_SCREENSHOT_FORMAT = os.environ.get(
+    "MOBILEGYM_SCREENSHOT_FORMAT", "png"
+).strip().lower()
+MOBILEGYM_SCREENSHOT_QUALITY = int(
+    os.environ.get("MOBILEGYM_SCREENSHOT_QUALITY", "95")
+)
 
 # Task catalogue defaults shared by the runbench runner and the env backend.
 MOBILE_GYM_DEFAULT_MAX_STEPS = 30
@@ -394,9 +410,18 @@ class MobileGymBrowserDriver(DeviceDriver):
     # -- state / observation ------------------------------------------------
 
     async def screenshot(self, hide_overlay: bool = True) -> bytes:
-        """Return the simulator's native JPEG frame (1080x2400)."""
+        """Return the simulator's native frame (1080x2400).
+
+        PNG by default, so the planner's passthrough image carries no
+        compression artifacts; ``MOBILEGYM_SCREENSHOT_FORMAT=jpeg`` restores
+        the old behavior for an A/B.
+        """
         await self.ensure_connected()
-        return await self.env.page.screenshot(type="jpeg", quality=80)
+        if MOBILEGYM_SCREENSHOT_FORMAT in ("jpeg", "jpg"):
+            return await self.env.page.screenshot(
+                type="jpeg", quality=MOBILEGYM_SCREENSHOT_QUALITY
+            )
+        return await self.env.page.screenshot(type="png")
 
     def _portal_stub(self) -> Dict[str, Any]:
         """The vision-only state: no accessibility tree."""
