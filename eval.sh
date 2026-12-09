@@ -158,6 +158,17 @@ kill_tree() {
 
 http_ok() { curl -fsS -m "${2:-5}" -o /dev/null "$1" 2>/dev/null; }
 
+# 模型端点的 /models 检查：默认本地 sglang 无鉴权；第三方 OpenAI 兼容端点
+# 通过 OPENAI_API_KEY 传 key（与 start_agent_services 注入的一致）。
+model_http_ok() {
+  local url="$1" timeout="${2:-5}"
+  if [ -n "${OPENAI_API_KEY:-}" ] && [ "$OPENAI_API_KEY" != "EMPTY" ]; then
+    curl -fsS -m "$timeout" -H "Authorization: Bearer $OPENAI_API_KEY" -o /dev/null "$url" 2>/dev/null
+  else
+    curl -fsS -m "$timeout" -o /dev/null "$url" 2>/dev/null
+  fi
+}
+
 # 占用某端口的 PID（找不到时输出空）
 port_owner() {
   local p="$1"
@@ -473,7 +484,8 @@ preflight_backends() {
     ports=""
     for ((j = 1; j <= BACKENDS_PER_ENV; j++)); do
       port="$(backend_port "$i" "$j")"
-      if backend_healthy "$port"; then
+      # dry-run 不连真实后端：按「全部健康」填充槽位，保证后续能打印计划命令。
+      if [ "$DRY_RUN" -eq 1 ] || backend_healthy "$port"; then
         ports+="${ports:+,}${port}"
         all_ports+=( "$port" )
       else
@@ -531,7 +543,7 @@ preflight_models() {
     port="$(model_port "$i")"
     url="http://$HOST:$port/v1"
 
-    if [ "$SKIP_MODEL_CHECK" -eq 0 ] && ! http_ok "$url/models" 5; then
+    if [ "$SKIP_MODEL_CHECK" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && ! model_http_ok "$url/models" 5; then
       die "模型服务 $url 不可用（进程 $i）。
     每个进程需要一个 OpenAI 兼容端点（默认端口 $((MODEL_PORT_BASE + i - 1))）。
     用 --models / --model-port-base 调整，或加 --no-model-check 跳过检查。"
@@ -541,8 +553,15 @@ preflight_models() {
       k=$((i - 1))
       [ "$k" -ge "${#wanted[@]}" ] && k=$(( ${#wanted[@]} - 1 ))
       model="$(printf '%s' "${wanted[k]}" | tr -d '[:space:]')"
+    elif [ "$DRY_RUN" -eq 1 ]; then
+      model="$POLICY"
     else
-      model="$(curl -fsS -m 5 "$url/models" 2>/dev/null | jq -r '.data[0].id // empty' 2>/dev/null)"
+      local -a auth=()
+      if [ -n "${OPENAI_API_KEY:-}" ] && [ "$OPENAI_API_KEY" != "EMPTY" ]; then
+        auth=( -H "Authorization: Bearer $OPENAI_API_KEY" )
+      fi
+      model="$(curl -fsS -m 5 "${auth[@]+"${auth[@]}"}" "$url/models" 2>/dev/null \
+        | jq -r '.data[0].id // empty' 2>/dev/null)"
     fi
     if [ -z "$model" ]; then
       warn "读不到进程 $i 的模型名（$url/models）；用 --models 指定"
@@ -730,9 +749,15 @@ apply_pool_seed() {
 
 # ------------------------------- 阶段 3 -------------------------------------
 cmd_eval() {
-  [ -n "$RUN_DIR" ] || RUN_DIR="$(latest_run_dir)" \
-    || die "找不到上一次 start 的运行目录；先 ./eval.sh start，或用 --run-dir 指定"
-  [ -f "$RUN_DIR/procs.tsv" ] || die "$RUN_DIR/procs.tsv 不存在；先 ./eval.sh start"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    # dry-run 不要求真实运行目录，退回上次记录或一个占位目录即可打印计划命令
+    [ -n "$RUN_DIR" ] || RUN_DIR="$(latest_run_dir 2>/dev/null || true)"
+    [ -n "$RUN_DIR" ] || RUN_DIR="$RUNS_ROOT/launch_dryrun"
+  else
+    [ -n "$RUN_DIR" ] || RUN_DIR="$(latest_run_dir)" \
+      || die "找不到上一次 start 的运行目录；先 ./eval.sh start，或用 --run-dir 指定"
+    [ -f "$RUN_DIR/procs.tsv" ] || die "$RUN_DIR/procs.tsv 不存在；先 ./eval.sh start"
+  fi
 
   # 复用已启动的服务：要测的进程列表以 procs.tsv 为准（start 起了几个就测几个模型），
   # 所以 eval 子命令不需要、也不使用 --processes / --backends-per-env。
@@ -742,25 +767,29 @@ cmd_eval() {
   # 分片列表以【agent】为准：池模式下 env 只有 1 个，但模型有 PROCS 个
   local -a shards=()
   local i port aport
-  for i in $(recorded_indices agent); do
-    aport="$(lookup_port agent "$i" 2>/dev/null)" || continue
-    port="$(eval_env_port "$i")"
-    http_ok "http://$HOST:$port/v1/health" 5  || { warn "环境服务 (:$port) 不健康，跳过该模型"; continue; }
-    http_ok "http://$HOST:$aport/v1/health" 5 || { warn "智能体服务 $i (:$aport) 不健康，跳过该模型"; continue; }
-    shards+=( "$i" )
-  done
+  if [ "$DRY_RUN" -eq 1 ]; then
+    # dry-run：服务还没真起，不探活；用记录里的槽位或计划中的进程号
+    shards=( $(recorded_indices agent) )
+    [ "${#shards[@]}" -gt 0 ] || shards=( $(seq 1 "$PROCS") )
+  else
+    for i in $(recorded_indices agent); do
+      aport="$(lookup_port agent "$i" 2>/dev/null)" || continue
+      port="$(eval_env_port "$i")"
+      http_ok "http://$HOST:$port/v1/health" 5  || { warn "环境服务 (:$port) 不健康，跳过该模型"; continue; }
+      http_ok "http://$HOST:$aport/v1/health" 5 || { warn "智能体服务 $i (:$aport) 不健康，跳过该模型"; continue; }
+      shards+=( "$i" )
+    done
+  fi
   if [ "${#shards[@]}" -eq 0 ]; then
-    if [ "$DRY_RUN" -eq 1 ] && [ "${#ACTIVE[@]}" -gt 0 ]; then
-      shards=( "${AGENT_SLOTS[@]}" )   # dry-run：还没真起服务，用计划中的 agent 槽位
-    else
-      die "没有可用的 env/agent 服务对；先 ./eval.sh start"
-    fi
+    die "没有可用的 env/agent 服务对；先 ./eval.sh start"
   fi
 
-  # 清掉上一次的 eval 记录，避免重复行
-  awk -F'\t' '$1 != "eval"' "$RUN_DIR/procs.tsv" > "$RUN_DIR/procs.tsv.tmp" \
-    && mv -f "$RUN_DIR/procs.tsv.tmp" "$RUN_DIR/procs.tsv"
-  mkdir -p "$RUN_DIR/results"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    # 清掉上一次的 eval 记录，避免重复行
+    awk -F'\t' '$1 != "eval"' "$RUN_DIR/procs.tsv" > "$RUN_DIR/procs.tsv.tmp" \
+      && mv -f "$RUN_DIR/procs.tsv.tmp" "$RUN_DIR/procs.tsv"
+    mkdir -p "$RUN_DIR/results"
+  fi
 
   # 每个进程跑【完整】任务集：进程之间比的是模型，不是任务。
   # --task-index-range 是给所有进程共同使用的筛选条件，不是切片。
@@ -1153,6 +1182,8 @@ cmd_stop() {
 # --------------------------------- 启动 -------------------------------------
 start_all() {
   require_tools
+  # 提前注入 key：preflight_models 的鉴权检查与 start_agent_services 共用
+  export OPENAI_API_KEY="${OPENAI_API_KEY:-EMPTY}"
   # 预检先做：预检失败时不留下任何目录，也不动 latest_launch
   preflight_backends
   preflight_models
@@ -1187,6 +1218,7 @@ case "$CMD" in
     ;;
   eval)
     require_tools
+    export OPENAI_API_KEY="${OPENAI_API_KEY:-EMPTY}"
     cmd_eval
     ;;
   stop)   cmd_stop ;;

@@ -565,6 +565,20 @@ preflight_models() {
   done
 }
 
+# 端口被占时给用户的处置建议：先按 PID 反查所属 run 目录，查不到就只给 kill。
+port_conflict_hint() {
+  local pid="$1" d
+  printf '    最常见的原因：上一轮测评跑完后 env/agent 服务会保留（方便重跑 eval）。\n'
+  if [ -n "$pid" ]; then
+    if d="$(run_dir_of_pid "$pid" 2>/dev/null)" && [ -n "$d" ]; then
+      printf '    停止它:  ./eval_mobilegym.sh stop --run-dir %s\n' "$d"
+    else
+      printf '    停止它:  kill %s    #（记录里找不到这个 PID，直接按 PID 停）\n' "$pid"
+    fi
+  fi
+  printf '    或换一套端口: --env-port-base 9101 --agent-port-base 9401'
+}
+
 preflight_ports() {
   [ "$DRY_RUN" -eq 1 ] && return 0
   local i port
@@ -573,7 +587,7 @@ preflight_ports() {
       if port_in_use "$port"; then
         local holder; holder="$(port_owner "$port")"
         die "端口 $port 已被占用（进程 $i）${holder:+，pid=$holder $(ps -o args= -p "$holder" 2>/dev/null | cut -c1-90)}
-    先 ./eval_mobilegym.sh stop，或换一套端口：--env-port-base 9101 --agent-port-base 9401"
+$(port_conflict_hint "$holder")"
       fi
     done
   done
