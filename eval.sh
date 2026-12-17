@@ -35,6 +35,10 @@
 #     --backend-port-base N     环境后端端口基准（默认 android-world 3801 / mobile-world 6801）
 #     --backends-per-env N      每个环境服务的后端数（默认 4）
 #     --model-port-base N       模型服务端口基准（默认 29100）
+#     --model-host HOST         模型服务主机（默认 = --host；裸主机自动拼 :port/v1，
+#                               host:port 原样使用，带 scheme 的只补 /v1）
+#     --model-base-url URL      模型服务完整 base URL（如 https://api.openai.com/v1）
+#     --model-urls a,b,c        每个进程的模型 base URL（不足时复用最后一个）
 #     --models a,b,c,d          各进程的模型名（默认从 /v1/models 自动读取）
 #     --policy NAME             智能体策略（默认 qwen35）
 #     --policy-config PATH      策略配置底稿，按进程覆盖 model / base_url
@@ -44,6 +48,9 @@
 #     --max-retry N             单任务出现 error 时的同进程重试次数（默认 10，0 关闭）
 #                               每次重试重新执行整个任务并获得完整的 --task-timeout
 #     --task-index-range A-B    只跑任务列表的 A-B 段；所有进程共用同一段
+#     --tasks id1,id2           只跑指定任务；所有进程共用同一组
+#     --difficulty LEVEL        只跑指定难度（可重复：easy / medium / hard）
+#                               仅 android-world；mobile-world 的任务没有该字段
 #     --seed N                  套件随机种子（AndroidWorld）
 #     --n-task-combinations N   AndroidWorld 每任务实例数
 #     --no-resume               不跳过已记录的任务
@@ -100,6 +107,8 @@ BACKEND_PORT_BASE=""          # 留空 = 按 BACKEND_KIND 取默认值
 BACKENDS_PER_ENV=4
 MODEL_PORT_BASE=29100
 HOST="127.0.0.1"
+MODEL_HOST=""
+MODEL_BASE_URLS=""
 POLICY="qwen35"
 POLICY_CONFIG="$ROOT/agent-harness/agent_harness/agents/qwen35/configs/qwen35_aug.json"
 MODELS=""
@@ -111,6 +120,8 @@ RERUN_FAIL_DIR=""
 TASK_TIMEOUT=3600
 MAX_RETRY=10
 TASK_INDEX_RANGE=""
+TASKS=""
+DIFFICULTY=()
 SEED=""
 NCOMB=""
 HEALTH_TIMEOUT=300
@@ -167,6 +178,50 @@ model_http_ok() {
   else
     curl -fsS -m "$timeout" -o /dev/null "$url" 2>/dev/null
   fi
+}
+
+# 每个进程的模型 base URL：--model-urls / --model-base-url 优先，
+# 其次 --model-host（裸主机自动拼 :port/v1），最后回落到 --host。
+MODEL_URL_LIST=()
+parse_model_urls() {
+  MODEL_URL_LIST=()
+  [ -n "$MODEL_BASE_URLS" ] || return 0
+  local u
+  IFS=',' read -r -a _murls <<< "$MODEL_BASE_URLS"
+  for u in "${_murls[@]}"; do
+    u="$(printf '%s' "$u" | tr -d '[:space:]')"
+    u="${u%/}"
+    [ -n "$u" ] && MODEL_URL_LIST+=( "$u" )
+  done
+  [ "${#MODEL_URL_LIST[@]}" -ge 1 ] || die "--model-base-url/--model-urls 为空"
+}
+
+model_base_url_for() {
+  local i="$1" idx host url
+  if [ "${#MODEL_URL_LIST[@]}" -gt 0 ]; then
+    idx=$((i - 1))
+    [ "$idx" -ge "${#MODEL_URL_LIST[@]}" ] && idx=$(( ${#MODEL_URL_LIST[@]} - 1 ))
+    printf '%s' "${MODEL_URL_LIST[$idx]}"
+    return 0
+  fi
+  host="${MODEL_HOST:-$HOST}"
+  case "$host" in
+    *://*)
+      url="${host%/}"
+      case "$url" in
+        */v1) ;;
+        *) url="$url/v1" ;;
+      esac
+      printf '%s' "$url"
+      ;;
+    *:*)
+      # host:port 已自带端口，不能再拼 model_port
+      printf 'http://%s/v1' "$host"
+      ;;
+    *)
+      printf 'http://%s:%s/v1' "$host" "$(model_port "$i")"
+      ;;
+  esac
 }
 
 # 占用某端口的 PID（找不到时输出空）
@@ -284,7 +339,11 @@ model_of_shard() {
   fi
   m="${PROCESS_MODEL[$i]:-}"
   [ -n "$m" ] && { printf '%s' "$m"; return 0; }
-  curl -fsS -m 5 "http://$HOST:$(model_port "$i")/v1/models" 2>/dev/null \
+  local -a auth=()
+  if [ -n "${OPENAI_API_KEY:-}" ] && [ "$OPENAI_API_KEY" != "EMPTY" ]; then
+    auth=( -H "Authorization: Bearer $OPENAI_API_KEY" )
+  fi
+  curl -fsS -m 5 "${auth[@]+"${auth[@]}"}" "$(model_base_url_for "$i")/models" 2>/dev/null \
     | jq -r '.data[0].id // empty' 2>/dev/null
 }
 
@@ -384,6 +443,8 @@ while [ $# -gt 0 ]; do
     --backend-port-base)   BACKEND_PORT_BASE="${2:?缺数值}"; shift 2 ;;
     --backends-per-env)    BACKENDS_PER_ENV="${2:?缺数值}"; shift 2 ;;
     --model-port-base)     MODEL_PORT_BASE="${2:?缺数值}"; shift 2 ;;
+    --model-host)          MODEL_HOST="${2:?缺数值}"; shift 2 ;;
+    --model-base-url|--model-urls) MODEL_BASE_URLS="${2:?缺数值}"; shift 2 ;;
     --models)              MODELS="${2:?缺数值}"; shift 2 ;;
     --policy)              POLICY="${2:?缺数值}"; shift 2 ;;
     --policy-config)       POLICY_CONFIG="${2:?缺数值}"; shift 2 ;;
@@ -392,6 +453,8 @@ while [ $# -gt 0 ]; do
     --task-timeout)        TASK_TIMEOUT="${2:?缺数值}"; shift 2 ;;
     --max-retry)           MAX_RETRY="${2:?缺数值}"; shift 2 ;;
     --task-index-range)    TASK_INDEX_RANGE="${2:?缺数值}"; shift 2 ;;
+    --tasks)               TASKS="${2:?缺数值}"; shift 2 ;;
+    --difficulty)          DIFFICULTY+=( "${2:?缺数值}" ); shift 2 ;;
     --seed)                SEED="${2:?缺数值}"; shift 2 ;;
     --n-task-combinations) NCOMB="${2:?缺数值}"; shift 2 ;;
     --host)                HOST="${2:?缺数值}"; shift 2 ;;
@@ -534,19 +597,19 @@ preflight_backends() {
 declare -A PROCESS_MODEL=()
 
 preflight_models() {
-  local i port url model k
+  local i url model k
   local -a wanted=()
   [ -n "$MODELS" ] && IFS=',' read -r -a wanted <<< "$MODELS"
 
   # 模型是按「被测 agent」绑定的，池模式下与 env 槽位无关
   for i in "${AGENT_SLOTS[@]}"; do
-    port="$(model_port "$i")"
-    url="http://$HOST:$port/v1"
+    url="$(model_base_url_for "$i")"
 
     if [ "$SKIP_MODEL_CHECK" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && ! model_http_ok "$url/models" 5; then
       die "模型服务 $url 不可用（进程 $i）。
-    每个进程需要一个 OpenAI 兼容端点（默认端口 $((MODEL_PORT_BASE + i - 1))）。
-    用 --models / --model-port-base 调整，或加 --no-model-check 跳过检查。"
+    每个进程需要一个 OpenAI 兼容端点（默认 http://$HOST:$((MODEL_PORT_BASE + i - 1))/v1）。
+    用 --models / --model-host / --model-base-url / --model-port-base 调整，
+    或加 --no-model-check 跳过检查。"
     fi
 
     if [ "${#wanted[@]}" -gt 0 ]; then
@@ -599,6 +662,9 @@ prepare_run_dir() {
 # 只在服务真正就绪（或用户显式指定 --run-dir）后，才把 latest_launch 指过来，
 # 免得一次预检失败的 start 把指针推到一个空目录上。
 publish_run_dir() {
+  # dry-run 不建任何真实服务，跑完就是一个空目录 —— 发布它会让 latest_launch
+  # 指向一个没有 procs.tsv 的壳，之后不带参数的 eval/status/stop 全部失效。
+  [ "$DRY_RUN" -eq 1 ] && return 0
   # 指向共享区之外（比如本机 /tmp）的路径不要发布：别的机器根本访问不到，
   # 会污染共享指针并给出误导性的 stop 建议。
   local abs; abs="$(readlink -f -- "$RUN_DIR" 2>/dev/null || printf '%s' "$RUN_DIR")"
@@ -659,7 +725,8 @@ $hint"
 
 # ------------------------------- 阶段 2 -------------------------------------
 write_policy_config() {
-  local i="$1" out="$2" model="$3" base="http://$HOST:$(model_port "$i")/v1"
+  local i="$1" out="$2" model="$3" base
+  base="$(model_base_url_for "$i")"
   if [ -f "$POLICY_CONFIG" ]; then
     jq --arg m "$model" --arg b "$base" '.model = $m | .base_url = $b' "$POLICY_CONFIG" > "$out" \
       || die "无法生成策略配置 $out（底稿: $POLICY_CONFIG）"
@@ -794,7 +861,7 @@ cmd_eval() {
   # 每个进程跑【完整】任务集：进程之间比的是模型，不是任务。
   # --task-index-range 是给所有进程共同使用的筛选条件，不是切片。
   local total=0
-  if [ -z "$TASK_INDEX_RANGE" ]; then
+  if [ -z "$TASK_INDEX_RANGE" ] && [ -z "$TASKS" ] && [ "${#DIFFICULTY[@]}" -eq 0 ]; then
     local env_port_0; env_port_0="$(shard_env_port "${shards[0]}")"
     total="$(curl -fsS -m 30 "http://$HOST:$env_port_0/v1/tasks" 2>/dev/null \
       | jq -r '[.[].id] | reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end) | length' \
@@ -810,7 +877,11 @@ cmd_eval() {
       warn "dry-run：没有读到任务清单"
     fi
   else
-    info "任务区间: $TASK_INDEX_RANGE；${#shards[@]} 个进程各跑这一整段"
+    local _sel=""
+    [ -n "$TASK_INDEX_RANGE" ] && _sel+="区间 $TASK_INDEX_RANGE "
+    [ -n "$TASKS" ]            && _sel+="任务 $TASKS "
+    [ "${#DIFFICULTY[@]}" -gt 0 ] && _sel+="难度 ${DIFFICULTY[*]} "
+    info "任务筛选: ${_sel% }；${#shards[@]} 个进程各跑这一整段"
   fi
 
   # 池模式下套件种子必须由这里统一应用一次：多个 runner 各自 reinitialize
@@ -874,6 +945,15 @@ cmd_eval() {
       --evidence-dir "$evdir"
       --output "$out" )
     [ -n "$TASK_INDEX_RANGE" ] && cmd+=( --task-index-range "$TASK_INDEX_RANGE" )
+    [ -n "$TASKS" ] && cmd+=( --tasks "$TASKS" )
+    if [ "${#DIFFICULTY[@]}" -gt 0 ]; then
+      if [ "$BACKEND_KIND" = "android-world" ]; then
+        local d
+        for d in "${DIFFICULTY[@]}"; do cmd+=( --difficulty "$d" ); done
+      else
+        warn "$BACKEND_KIND 的任务没有难度字段，--difficulty 已忽略"
+      fi
+    fi
     [ "$RERUN_FAIL" -eq 1 ] && cmd+=( --rerun-fail "$src" )
     # 重跑也需要 --resume：中断后再跑一次就能从 <model>_rerun.json 接着来。
     # runner 只在 --resume 与 --rerun-fail 指向同一个文件时才拒绝
@@ -1186,6 +1266,7 @@ start_all() {
   export OPENAI_API_KEY="${OPENAI_API_KEY:-EMPTY}"
   # 预检先做：预检失败时不留下任何目录，也不动 latest_launch
   preflight_backends
+  parse_model_urls
   preflight_models
   prepare_run_dir
   info "运行目录: $RUN_DIR"
@@ -1219,6 +1300,7 @@ case "$CMD" in
   eval)
     require_tools
     export OPENAI_API_KEY="${OPENAI_API_KEY:-EMPTY}"
+    parse_model_urls
     cmd_eval
     ;;
   stop)   cmd_stop ;;

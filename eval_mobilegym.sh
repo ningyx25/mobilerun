@@ -65,7 +65,8 @@
 #     --env-port-base N         环境服务端口基准（默认 9001）
 #     --agent-port-base N       智能体服务端口基准（默认 9301）
 #     --model-port-base N       模型服务端口基准（默认 29100；配合 --model-host）
-#     --model-host HOST         模型服务主机（默认 = --host；裸主机自动拼 :port/v1）
+#     --model-host HOST         模型服务主机（默认 = --host；裸主机自动拼 :port/v1，
+#                               host:port 原样使用，带 scheme 的只补 /v1）
 #     --model-base-url URL      模型服务完整 base URL（如 https://api.openai.com/v1）
 #     --model-urls a,b,c        每个进程的模型 base URL（不足时复用最后一个）
 #     --health-timeout SEC      服务启动等待（默认 600；K 个浏览器是串行启动的）
@@ -487,6 +488,10 @@ model_base_url_for() {
       esac
       printf '%s' "$url"
       ;;
+    *:*)
+      # host:port 已自带端口，不能再拼 model_port
+      printf 'http://%s/v1' "$host"
+      ;;
     *)
       printf 'http://%s:%s/v1' "$host" "$(model_port "$i")"
       ;;
@@ -894,15 +899,24 @@ cmd_eval() {
   fi
 
   local total=0
-  if [ -z "$TASK_INDEX_RANGE" ] && [ -z "$TASKS" ] && [ "$DRY_RUN" -eq 0 ]; then
-    local eport0; eport0="$(lookup_port env "${shards[0]}")"
-    total="$(curl -fsS -m 30 "http://$HOST:$eport0/v1/tasks" 2>/dev/null \
-      | jq -r '[.[].id] | reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end) | length' \
-      2>/dev/null)"
-    case "$total" in ''|*[!0-9]*)
-      die "无法读取任务清单（http://$HOST:$eport0/v1/tasks）" ;;
-    esac
-    info "任务总数: $total；${#shards[@]} 个进程各跑完整任务集"
+  if [ -z "$TASK_INDEX_RANGE" ] && [ -z "$TASKS" ] && [ "${#DIFFICULTY[@]}" -eq 0 ]; then
+    # dry-run 时服务还没起，读不到任务清单，直接去打印计划命令
+    if [ "$DRY_RUN" -eq 0 ]; then
+      local eport0; eport0="$(lookup_port env "${shards[0]}")"
+      total="$(curl -fsS -m 30 "http://$HOST:$eport0/v1/tasks" 2>/dev/null \
+        | jq -r '[.[].id] | reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end) | length' \
+        2>/dev/null)"
+      case "$total" in ''|*[!0-9]*)
+        die "无法读取任务清单（http://$HOST:$eport0/v1/tasks）" ;;
+      esac
+      info "任务总数: $total；${#shards[@]} 个进程各跑完整任务集"
+    fi
+  else
+    local _sel=""
+    [ -n "$TASK_INDEX_RANGE" ] && _sel+="区间 $TASK_INDEX_RANGE "
+    [ -n "$TASKS" ]            && _sel+="任务 $TASKS "
+    [ "${#DIFFICULTY[@]}" -gt 0 ] && _sel+="难度 ${DIFFICULTY[*]} "
+    info "任务筛选: ${_sel% }；${#shards[@]} 个进程各跑这一整段"
   fi
 
   local idx out parallel log pid eport aport model safe_model src evdir
